@@ -1,4 +1,5 @@
 import { apiClient, pluginPath } from "./client";
+import { hostManagementGet, httpStatus } from "./hostManagement";
 import type { CatalogModel } from "../types";
 
 /** Prefix applied to custom classify groups in catalog entries / ModelRule.group. */
@@ -54,17 +55,7 @@ const TIERED_PROVIDERS = new Set(["codex", "antigravity"]);
 // "supported"/"unknown" as the untiered bucket.
 const SUPPORTED_GROUP = "supported";
 
-// Map the per-channel API-key management endpoints to the provider identity
-// used in the catalog. The endpoint returns its key list under a top-level
-// key named like the channel (e.g. { "gemini-api-key": [...] }); the provider
-// group in the picker is the bare name ("gemini"). A non-empty list means the
-// user has configured at least one API-key credential for that provider.
-const API_KEY_CHANNELS: Record<string, string> = {
-  "gemini-api-key": "gemini",
-  "claude-api-key": "claude",
-  "codex-api-key": "codex",
-  "vertex-api-key": "vertex",
-};
+const API_KEY_CHANNELS = ["gemini", "claude", "codex", "vertex"] as const;
 
 interface RawEntry {
   provider?: string;
@@ -139,8 +130,9 @@ function toStrings(v: unknown): string[] {
 
 function fromOpenAICompat(payload: unknown): RawEntry[] {
   const root = payload as Record<string, unknown> | null;
-  const list = root?.["openai-compatibility"];
+  const list = Array.isArray(payload) ? payload : root?.["openai-compatibility"];
   if (!Array.isArray(list)) return [];
+  // An OpenAI-compatible group can legitimately use no upstream API key.
   return list.map((item) => {
     const o = item as Record<string, unknown> | null;
     // Prefer `name` (e.g. "opencode") as the provider identity on CPA's
@@ -240,18 +232,19 @@ function fromModelDefinitions(channel: string, payload: unknown): RawEntry[] {
   return [{ provider: channel, models }];
 }
 
-// Is the *-api-key list at `endpoint` non-empty? CPA's Get<Key> handlers return
-// 200 with a top-level "<channel>-api-key": [...] array (nil/empty when none
-// configured), NOT a 404, so we must inspect the body to know whether a
-// credential is actually present. Returns the mapped provider name when at
-// least one key exists, else "".
-function apiKeyProviderIfConfigured(endpoint: string, payload: unknown): string {
-  const provider = API_KEY_CHANNELS[endpoint];
-  if (!provider) return "";
-  const root = payload as Record<string, unknown> | null;
-  if (!root) return "";
-  const list = root[endpoint];
-  return Array.isArray(list) && list.length > 0 ? provider : "";
+function hasV8Keys(group: Record<string, unknown> | null): boolean {
+  return Array.isArray(group?.keys) && group.keys.some((entry: unknown) => {
+    const key = (entry as Record<string, unknown> | null)?.["api-key"];
+    return typeof key === "string" && key.trim() !== "";
+  });
+}
+
+function apiKeyProviderConfigured(legacyField: string, payload: unknown): boolean {
+  if (Array.isArray(payload)) {
+    return payload.some((group) => hasV8Keys(group as Record<string, unknown> | null));
+  }
+  const list = (payload as Record<string, unknown> | null)?.[legacyField];
+  return Array.isArray(list) && list.length > 0;
 }
 
 // Filter the collected raw entries down to those that should be visible in the
@@ -324,13 +317,14 @@ export async function fetchCatalog(
     try {
       const { data } = await p;
       apply(data);
-    } catch {
+    } catch (error) {
+      if ([401, 403].includes(httpStatus(error) ?? 0)) throw error;
       /* skip unavailable source */
     }
   };
 
   await safe(
-    c.get("/v0/management/openai-compatibility"),
+    hostManagementGet(c, "/config/api-keys/openai-compatibility", "/openai-compatibility"),
     (d) => {
       const compatEntries = fromOpenAICompat(d);
       // Every provider listed under openai-compatibility is, by construction,
@@ -345,15 +339,10 @@ export async function fetchCatalog(
     },
   );
 
-  // Per-channel API-key endpoints. These responses carry their key list under a
-  // top-level "<channel>-api-key" array (NOT under "models"/"keys"), so
-  // fromChannelKey yields no models here — we use them solely to detect whether
-  // the user has configured an API-key credential, marking the mapped provider
-  // as configured when the list is non-empty.
-  for (const ch of Object.keys(API_KEY_CHANNELS)) {
-    await safe(c.get("/v0/management/" + ch), (d) => {
-      const provider = apiKeyProviderIfConfigured(ch, d);
-      if (provider) configuredProviders.add(provider);
+  for (const provider of API_KEY_CHANNELS) {
+    const legacyField = provider + "-api-key";
+    await safe(hostManagementGet(c, "/config/api-keys/" + provider, "/" + legacyField), (data) => {
+      if (apiKeyProviderConfigured(legacyField, data)) configuredProviders.add(provider);
     });
   }
 
@@ -361,17 +350,19 @@ export async function fetchCatalog(
   // /catalog so classify rules + built-in tiers are applied server-side
   // (custom groups come back as classify:<name>). Compat/API-key channels
   // stay flat and are merged separately above/below.
-  await safe(c.get("/v0/management/auth-files"), async (d) => {
+  await safe(hostManagementGet(c, "/credentials", "/auth-files"), async (d) => {
     const metas = fromAuthFiles(d);
     for (const m of metas) {
       if (m.provider) configuredProviders.add(m.provider);
     }
     const perFile = await Promise.all(
       metas.map((m) =>
-        c
-          .get("/v0/management/auth-files/models", { params: { name: m.name } })
+        hostManagementGet(c, "/credentials/models", "/auth-files/models", { name: m.name })
           .then((r) => ({ meta: m, data: r.data }))
-          .catch(() => null),
+          .catch((error: unknown) => {
+            if ([401, 403].includes(httpStatus(error) ?? 0)) throw error;
+            return null;
+          }),
       ),
     );
 
@@ -416,7 +407,8 @@ export async function fetchCatalog(
         // came back flat (empty group) — mirrors prior TIERED_PROVIDERS logic.
         if (TIERED_PROVIDERS.has(provider)) authFileTieredProviders.add(provider);
       }
-    } catch {
+    } catch (error) {
+      if ([401, 403].includes(httpStatus(error) ?? 0)) throw error;
       for (const cred of credentials) {
         const provider = cred.provider.toLowerCase();
         const e: RawEntry = { provider, models: cred.models };
@@ -431,7 +423,7 @@ export async function fetchCatalog(
 
   for (const ch of STATIC_CHANNELS) {
     await safe(
-      c.get("/v0/management/model-definitions/" + ch),
+      hostManagementGet(c, "/routing/model-definitions/" + ch, "/model-definitions/" + ch),
       (d) => entries.push(...fromModelDefinitions(ch, d)),
     );
   }

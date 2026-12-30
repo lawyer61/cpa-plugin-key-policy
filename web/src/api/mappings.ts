@@ -1,4 +1,5 @@
 import { apiClient, pluginPath } from "./client";
+import { hostManagementGet } from "./hostManagement";
 import type {
   AliasMapping,
   ClassifyRule,
@@ -103,7 +104,7 @@ export async function classifyPreview(
 // extraction stays consistent with the Scheduler's built-in detection.
 export async function fetchCredentialDescriptors(): Promise<CredentialDescriptor[]> {
   const c = apiClient();
-  const { data } = await c.get<unknown>("/v0/management/auth-files");
+  const { data } = await hostManagementGet(c, "/credentials", "/auth-files");
   const root = data as Record<string, unknown> | null;
   const list = root?.["files"] ?? root?.["auth-files"];
   if (!Array.isArray(list)) return [];

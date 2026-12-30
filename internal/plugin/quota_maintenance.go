@@ -1263,13 +1263,9 @@ func quotaCycleID(fingerprint string, baselines map[quotaWindowKind]quotaWindowB
 	return hex.EncodeToString(sum[:16])
 }
 
-func (m *quotaManager) doCodexActivation(host HostClient, target codexMaintenanceTarget, payload []byte) (HostHTTPResponse, error) {
+func (m *quotaManager) doCodexActivation(host HostClient, target codexMaintenanceTarget, payload []byte, settings policy.QuotaManagementSettings, apiCallPath string) (HostHTTPResponse, error) {
 	if target.Proxy.Present {
-		response, err := m.bridge.doUpstream(context.Background(), m.store.QuotaManagementSettings(), target, http.MethodPost, codexActivationEndpoint, payload)
-		if err != nil {
-			return HostHTTPResponse{}, err
-		}
-		return response, nil
+		return m.bridge.callUpstream(context.Background(), settings, apiCallPath, target, http.MethodPost, codexActivationEndpoint, payload)
 	}
 	return host.Do(HostHTTPRequest{
 		Method: http.MethodPost,
@@ -1320,12 +1316,20 @@ func (m *quotaManager) tryActivate(host HostClient, rosterEntry HostAuthEntry, t
 	target.Credentials = currentCredentials
 	managementSettings := m.store.QuotaManagementSettings()
 	managementFingerprint := ""
+	var apiCallPath string
 	if target.Proxy.Present {
 		if !quotaManagementReady(managementSettings) || !managementSettings.ActivationEnabled {
 			m.setAuthActivationDeferred(rosterEntry.ID, "management_activation_disabled", now.Add(30*time.Minute))
 			return
 		}
 		managementFingerprint = quotaManagementSettingsFingerprint(managementSettings)
+		// Resolve the management route before committing an activation intent.
+		// Negotiation is read-only and failure must not spend an attempt.
+		apiCallPath, err = m.bridge.apiCallPath(context.Background(), managementSettings, false)
+		if err != nil {
+			m.setAuthActivationDeferred(rosterEntry.ID, bridgeErrorCode(err), now.Add(30*time.Minute))
+			return
+		}
 	}
 	activationModel := m.store.RuntimeSettings().QuotaActivationModel
 	activationPayload, err := buildCodexActivationPayload(activationModel)
@@ -1418,7 +1422,7 @@ func (m *quotaManager) tryActivate(host HostClient, rosterEntry HostAuthEntry, t
 		}
 	}
 
-	response, postErr := m.doCodexActivation(host, target, activationPayload)
+	response, postErr := m.doCodexActivation(host, target, activationPayload, managementSettings, apiCallPath)
 	release()
 	m.mu.Lock()
 	runtime = m.runtime.Auths[rosterEntry.ID]

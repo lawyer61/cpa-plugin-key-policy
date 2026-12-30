@@ -109,6 +109,8 @@ CPA-native keys are untouched unless explicitly imported as `native: true`. Impo
 
 ### Codex quota-aware Fill First and cycle maintenance
 
+Key Policy v0.11.1 prefers CPA's v8 native management API for credential/model discovery and the loopback quota bridge. Older CPA hosts use v0 only when the v8 probe returns 404. Plugin-owned routes, public Lookup URLs and existing state do not change.
+
 - `quota-fill-first` still applies binding, provider, status, Priority, positive weight, and auth concurrency first. For explicitly bound keys, group does not narrow that pool. It reads quota only inside the final legal pool.
 - Ready accounts are ordered by the earliest weekly/monthly long-window reset. The optional five-hour window is availability-only. A Ready affinity binding is not moved merely because another account resets earlier.
 - If quota evidence is unknown, selection falls back to stable Fill First inside the legal pool. Explicit exhaustion is not cleared by TTL expiry or a local reset timer; newer positive evidence is required.

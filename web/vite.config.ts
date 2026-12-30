@@ -27,6 +27,7 @@ export default defineConfig({
     port: 5174,
     proxy: {
       // Proxy management API calls to CPA during development to avoid CORS.
+      "/v8/management": { target: cpaBase, changeOrigin: true },
       "/v0/management": { target: cpaBase, changeOrigin: true },
       "/v1/models": { target: cpaBase, changeOrigin: true },
     },

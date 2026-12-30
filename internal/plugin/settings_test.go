@@ -40,7 +40,7 @@ func TestSchedulerSettingsManagementAndRestartPersistence(t *testing.T) {
 
 func TestQuotaManagementSettingsPersistRedactTestAndClear(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet || r.URL.Path != "/v0/management/plugins" {
+		if r.Method != http.MethodGet || r.URL.Path != quotaManagementV8Plugins {
 			t.Fatalf("connection test request = %s %s", r.Method, r.URL.Path)
 		}
 		if r.Header.Get("Authorization") != "Bearer management-secret" {

@@ -66,7 +66,10 @@ func TestNormalizeQuotaManagementBaseURLAcceptsOnlyLiteralLoopbackOrigin(t *test
 func TestQuotaManagementBridgeAPIRequestUsesMarkerAndExplicitProxy(t *testing.T) {
 	var received quotaManagementAPICallRequest
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v0/management/api-call" || r.Method != http.MethodPost {
+		if serveV8Plugins(w, r) {
+			return
+		}
+		if r.URL.Path != quotaManagementV8APICall || r.Method != http.MethodPost {
 			t.Fatalf("request = %s %s", r.Method, r.URL.Path)
 		}
 		if got := r.Header.Get("Authorization"); got != "Bearer management-secret" {
@@ -116,7 +119,10 @@ func TestQuotaManagementBridgeAPIRequestUsesMarkerAndExplicitProxy(t *testing.T)
 func TestQuotaManagementBridgePausesAfterManagementAuthFailure(t *testing.T) {
 	var mu sync.Mutex
 	calls := 0
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != quotaManagementV8Plugins {
+			t.Errorf("authentication failure must not cause legacy or upstream traffic: %s %s", r.Method, r.URL.Path)
+		}
 		mu.Lock()
 		calls++
 		mu.Unlock()
@@ -126,9 +132,8 @@ func TestQuotaManagementBridgePausesAfterManagementAuthFailure(t *testing.T) {
 
 	bridge := newQuotaManagementBridge()
 	settings := policy.QuotaManagementSettings{Enabled: true, BaseURL: server.URL, Key: "wrong"}
-	request := quotaManagementAPICallRequest{AuthIndex: "idx-a", Method: http.MethodGet, URL: codexQuotaEndpoint, ProxyURL: "direct", Header: map[string]string{"Authorization": "Bearer $TOKEN$"}}
 	for i := 0; i < 2; i++ {
-		_, _, err := bridge.do(context.Background(), settings, http.MethodPost, "/v0/management/api-call", request, false, false)
+		_, err := bridge.apiCallPath(context.Background(), settings, false)
 		if err == nil {
 			t.Fatal("management auth failure was accepted")
 		}
@@ -168,6 +173,14 @@ func TestQuotaManagementActivationSwitchBlocksOnlyBridgePOST(t *testing.T) {
 	var mu sync.Mutex
 	methods := []string{}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if serveV8Plugins(w, r) {
+			return
+		}
+		if r.URL.Path != quotaManagementV8APICall || r.Method != http.MethodPost {
+			t.Errorf("unexpected bridge path: %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
 		var request quotaManagementAPICallRequest
 		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
 			t.Fatal(err)
@@ -252,6 +265,14 @@ func TestLookupManualQuotaRefreshUsesManagementBridgeForProxyAuth(t *testing.T) 
 	clock := time.Date(2026, 9, 22, 15, 0, 0, 0, time.UTC)
 	requests := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if serveV8Plugins(w, r) {
+			return
+		}
+		if r.URL.Path != quotaManagementV8APICall || r.Method != http.MethodPost {
+			t.Errorf("unexpected bridge path: %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
 		var request quotaManagementAPICallRequest
 		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
 			t.Fatal(err)
@@ -315,5 +336,76 @@ func TestLookupManualQuotaRefreshUsesManagementBridgeForProxyAuth(t *testing.T) 
 	_, hostGET, hostPOST := host.counts()
 	if hostGET != 0 || hostPOST != 0 {
 		t.Fatalf("manual proxy refresh fell back to host callback: GET=%d POST=%d", hostGET, hostPOST)
+	}
+}
+
+func serveV8Plugins(w http.ResponseWriter, r *http.Request) bool {
+	if r.Method == http.MethodGet && r.URL.Path == quotaManagementV8Plugins {
+		_, _ = w.Write([]byte(`{"plugins":[]}`))
+		return true
+	}
+	return false
+}
+
+func TestQuotaManagementBridgeProbesOldCPAAndNeverReplaysActivation(t *testing.T) {
+	var mu sync.Mutex
+	var requests []string
+	oldCPA := true
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		requests = append(requests, r.Method+" "+r.URL.Path)
+		switch r.Method + " " + r.URL.Path {
+		case "GET " + quotaManagementV8Plugins:
+			if !oldCPA {
+				_, _ = w.Write([]byte(`{"plugins":[]}`))
+				return
+			}
+		case "GET " + quotaManagementV0Plugins:
+			if oldCPA {
+				_, _ = w.Write([]byte(`{"plugins":[]}`))
+				return
+			}
+		case "POST " + quotaManagementV0APICall:
+			if oldCPA {
+				_, _ = w.Write([]byte(`{"status_code":200,"header":{},"body":"{}"}`))
+				return
+			}
+		case "POST " + quotaManagementV8APICall:
+			_, _ = w.Write([]byte(`{"status_code":200,"header":{},"body":"{}"}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer server.Close()
+
+	bridge := newQuotaManagementBridge()
+	settings := policy.QuotaManagementSettings{Enabled: true, BaseURL: server.URL, Key: "test"}
+	target := codexMaintenanceTarget{AuthIndex: "auth-a", Proxy: codexAuthProxy{Present: true, Value: "http://127.0.0.1:18080"}}
+	ctx := context.Background()
+	for i := 0; i < 2; i++ {
+		if _, err := bridge.doUpstream(ctx, settings, target, http.MethodGet, codexQuotaEndpoint, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mu.Lock()
+	oldCPA = false
+	mu.Unlock()
+	if _, err := bridge.doUpstream(ctx, settings, target, http.MethodPost, codexActivationEndpoint, []byte("{}")); err == nil {
+		t.Fatal("expected the in-flight legacy activation to fail without replay")
+	}
+	if _, err := bridge.doUpstream(ctx, settings, target, http.MethodGet, codexQuotaEndpoint, nil); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	want := []string{
+		"GET " + quotaManagementV8Plugins, "GET " + quotaManagementV0Plugins,
+		"POST " + quotaManagementV0APICall, "POST " + quotaManagementV0APICall,
+		"POST " + quotaManagementV0APICall,
+		"GET " + quotaManagementV8Plugins, "POST " + quotaManagementV8APICall,
+	}
+	if strings.Join(requests, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("request sequence = %v; want %v", requests, want)
 	}
 }

@@ -25,6 +25,12 @@ const (
 
 	quotaManagementRequestTimeout = 65 * time.Second
 	quotaManagementResponseLimit  = 4 << 20
+	quotaManagementProbeTimeout   = 5 * time.Second
+
+	quotaManagementV8Plugins = "/v8/management/plugins"
+	quotaManagementV8APICall = "/v8/management/requests/api-call"
+	quotaManagementV0Plugins = "/v0/management/plugins"
+	quotaManagementV0APICall = "/v0/management/api-call"
 )
 
 type codexAuthProxy struct {
@@ -198,6 +204,8 @@ type quotaManagementBridge struct {
 	mu                sync.Mutex
 	pausedFingerprint string
 	lastError         string
+	apiFingerprint    string
+	apiPath           string
 }
 
 func newQuotaManagementBridge() *quotaManagementBridge {
@@ -222,6 +230,8 @@ func (b *quotaManagementBridge) reset() {
 	b.mu.Lock()
 	b.pausedFingerprint = ""
 	b.lastError = ""
+	b.apiFingerprint = ""
+	b.apiPath = ""
 	b.mu.Unlock()
 }
 
@@ -321,13 +331,52 @@ func (b *quotaManagementBridge) do(ctx context.Context, settings policy.QuotaMan
 	return raw, response.StatusCode, nil
 }
 
-func (b *quotaManagementBridge) test(ctx context.Context, settings policy.QuotaManagementSettings) error {
-	_, _, err := b.do(ctx, settings, http.MethodGet, "/v0/management/plugins", nil, true, true)
-	if err != nil {
-		return err
+// apiCallPath negotiates on a read, never on a potentially state-changing
+// api-call. Only a missing v8 route allows an older CPA to use v0.
+func (b *quotaManagementBridge) apiCallPath(ctx context.Context, settings policy.QuotaManagementSettings, connectionTest bool) (string, error) {
+	if b == nil {
+		return "", quotaManagementBridgeError{Code: "management_bridge_unavailable"}
 	}
-	b.reset()
-	return nil
+	fingerprint := quotaManagementSettingsFingerprint(settings)
+	if !connectionTest {
+		b.mu.Lock()
+		path, sameConfig := b.apiPath, b.apiFingerprint == fingerprint
+		b.mu.Unlock()
+		if sameConfig && path != "" {
+			return path, nil
+		}
+	}
+
+	probeCtx, cancel := context.WithTimeout(ctx, quotaManagementProbeTimeout)
+	defer cancel()
+	path := quotaManagementV8APICall
+	raw, status, err := b.do(probeCtx, settings, http.MethodGet, quotaManagementV8Plugins, nil, connectionTest, connectionTest)
+	if status == http.StatusNotFound && bridgeErrorCode(err) == "management_bridge_http_failed" {
+		path = quotaManagementV0APICall
+		raw, _, err = b.do(probeCtx, settings, http.MethodGet, quotaManagementV0Plugins, nil, connectionTest, connectionTest)
+	}
+	if err != nil {
+		return "", err
+	}
+	var list struct {
+		Plugins []json.RawMessage `json:"plugins"`
+	}
+	if json.Unmarshal(raw, &list) != nil || list.Plugins == nil {
+		return "", quotaManagementBridgeError{Code: "management_bridge_response_invalid"}
+	}
+
+	b.mu.Lock()
+	b.apiFingerprint, b.apiPath = fingerprint, path
+	if connectionTest && b.pausedFingerprint == fingerprint {
+		b.pausedFingerprint, b.lastError = "", ""
+	}
+	b.mu.Unlock()
+	return path, nil
+}
+
+func (b *quotaManagementBridge) test(ctx context.Context, settings policy.QuotaManagementSettings) error {
+	_, err := b.apiCallPath(ctx, settings, true)
+	return err
 }
 
 type quotaManagementAPICallRequest struct {
@@ -346,6 +395,14 @@ type quotaManagementAPICallResponse struct {
 }
 
 func (b *quotaManagementBridge) doUpstream(ctx context.Context, settings policy.QuotaManagementSettings, target codexMaintenanceTarget, method, endpoint string, body []byte) (HostHTTPResponse, error) {
+	path, err := b.apiCallPath(ctx, settings, false)
+	if err != nil {
+		return HostHTTPResponse{}, err
+	}
+	return b.callUpstream(ctx, settings, path, target, method, endpoint, body)
+}
+
+func (b *quotaManagementBridge) callUpstream(ctx context.Context, settings policy.QuotaManagementSettings, path string, target codexMaintenanceTarget, method, endpoint string, body []byte) (HostHTTPResponse, error) {
 	if !target.Proxy.Present || strings.TrimSpace(target.Proxy.Value) == "" || strings.TrimSpace(target.AuthIndex) == "" {
 		return HostHTTPResponse{}, quotaManagementBridgeError{Code: "management_bridge_target_invalid"}
 	}
@@ -362,8 +419,18 @@ func (b *quotaManagementBridge) doUpstream(ctx context.Context, settings policy.
 		},
 		Data: string(body),
 	}
-	raw, _, err := b.do(ctx, settings, http.MethodPost, "/v0/management/api-call", payload, false, false)
+	raw, status, err := b.do(ctx, settings, http.MethodPost, path, payload, false, false)
 	if err != nil {
+		// The local CPA might have been upgraded in place. Re-probe on the
+		// next operation, but never send this api-call again on another route.
+		if status == http.StatusNotFound || status == http.StatusGone {
+			fingerprint := quotaManagementSettingsFingerprint(settings)
+			b.mu.Lock()
+			if b.apiFingerprint == fingerprint && b.apiPath == path {
+				b.apiFingerprint, b.apiPath = "", ""
+			}
+			b.mu.Unlock()
+		}
 		return HostHTTPResponse{}, err
 	}
 	var response quotaManagementAPICallResponse
