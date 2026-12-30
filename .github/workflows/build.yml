@@ -154,7 +154,8 @@ jobs:
         timeout-minutes: 45
         uses: go-cross/cgo-actions@v1
         env:
-          GOFLAGS: -trimpath -buildmode=c-shared
+          # Without cshared the build silently selects main_stub.go.
+          GOFLAGS: -trimpath -buildmode=c-shared -tags=cshared
         with:
           dir: ./cmd/cpa-key-policy
           packages: .
