@@ -6,7 +6,7 @@
       "name": "CPA Key Policy (lawyer61)",
       "description": "Fail-closed account isolation with concurrency and affinity, quota-aware scheduling, anonymous Codex quota lookup, and an optional loopback management bridge for proxy-bound Codex quota maintenance.",
       "author": "lawyer61",
-      "version": "0.11.0",
+      "version": "0.11.2",
       "repository": "https://github.com/lawyer61/cpa-plugin-key-policy",
       "homepage": "https://github.com/lawyer61/cpa-plugin-key-policy",
       "license": "MIT",
